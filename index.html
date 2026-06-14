@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Interactive Audio Labeler — Tap to Music</title>
+<style>
+  :root{ --bg:#0c0f12; --fg:#e8eef8; --panel:#11161f; --line:#253146; --accent:#7c5cff; }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,Segoe UI,Roboto,Inter,Arial}
+  #controls{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px;background:linear-gradient(180deg,#0c1118,#0a0f15);border-bottom:1px solid #1b2433}
+  #controls button,#controls input,#controls select{background:#121722;border:1px solid #263145;color:var(--fg);border-radius:8px;padding:6px 10px}
+  #controls button{cursor:pointer;font-weight:600}
+  #controls button.primary{background:linear-gradient(180deg,#5c4dff,#4b39f2);border-color:#3a2fff;color:white}
+  #controls .note{opacity:.7;font-size:12px;margin-left:auto}
+  #canvasWrap{position:relative;height:320px;background:#0c1017;border-top:1px solid #192233;border-bottom:1px solid #192233;overflow-x:auto;overflow-y:hidden}
+  canvas{position:absolute;left:0;top:0;height:100%}
+  #wave{z-index:1}
+  #overlay{z-index:2}
+  #footer{padding:10px;color:#adbbd4;font-size:12px}
+  .kbd{padding:1px 6px;border:1px solid #2a3142;border-radius:6px;background:#0f141d;color:#cbd6ee}
+</style>
+</head>
+<body>
+  <div id="controls">
+    <input type="file" id="file" accept="audio/*"/>
+    <button id="play" class="primary">Play</button>
+    <button id="pause">Pause</button>
+    <button id="stop">Stop</button>
+    <button id="tap">Tap Label</button>
+    <button id="detect">Detect (pauses)</button>
+    <button id="reset">Reset</button>
+    <label>Zoom <input type="range" id="zoom" min="1" max="30" value="5"></label>
+    <span id="time">0.000 / 0.000 s</span>
+    <span class="note">Tips: <span class="kbd">Space</span> Play/Pause • <span class="kbd">M</span>/<span class="kbd">Enter</span> Tap label • Click while playing = tap at playhead • Click while paused = add at cursor • Alt+Click marker = delete • Drag marker to move</span>
+  </div>
+  <div id="canvasWrap">
+    <canvas id="wave"></canvas>
+    <canvas id="overlay"></canvas>
+  </div>
+  <div id="footer">
+    Detection uses a lightweight energy/spectral rise heuristic. “Detect” will pause playback first, then draw colored onset labels. You can still add manual taps while music plays.
+  </div>
+
+<script>
+// ====== Audio & State ======
+let actx, buffer, src, playing=false, startTime=0, pauseTime=0;
+const wrap = document.getElementById('canvasWrap');
+const wave = document.getElementById('wave');
+const overlay = document.getElementById('overlay');
+const ctxW = wave.getContext('2d');
+const ctxO = overlay.getContext('2d');
+const dpr = window.devicePixelRatio||1;
+let pxPerSec = 120; // zoom base
+let labels = []; // {t, text, color}
+let dragIndex = -1, dragging = false, dragPointerId = null;
+let duration = 0, sampleRate = 44100;
+
+// Colors for auto detection kinds
+const COLORS = { energy:'#2ecc71', flux:'#4dabf7', hybrid:'#00e5ff' };
+
+// ====== Helpers ======
+function setCanvasSizes(){
+  const cssWidth = Math.max(wrap.clientWidth, Math.max(1,duration) * pxPerSec);
+  wave.style.width = overlay.style.width = cssWidth + 'px';
+  wave.style.height = overlay.style.height = wrap.clientHeight + 'px';
+  wave.width = Math.floor(cssWidth*dpr); wave.height = Math.floor(wrap.clientHeight*dpr);
+  overlay.width = Math.floor(cssWidth*dpr); overlay.height = Math.floor(wrap.clientHeight*dpr);
+  ctxW.setTransform(dpr,0,0,dpr,0,0); ctxO.setTransform(dpr,0,0,dpr,0,0);
+}
+function timeToX(t){ return t * pxPerSec; }
+function xToTime(x){ return x / pxPerSec; }
+
+// ====== File Load ======
+const fileEl = document.getElementById('file');
+fileEl.addEventListener('change', async (e)=>{
+  const f = e.target.files[0]; if(!f) return;
+  actx = actx || new (window.AudioContext||window.webkitAudioContext)();
+  const ab = await f.arrayBuffer();
+  buffer = await actx.decodeAudioData(ab);
+  duration = buffer.duration; sampleRate = buffer.sampleRate;
+  labels = [];
+  updateTimeLabel(0);
+  setCanvasSizes();
+  drawAll();
+});
+
+// ====== Playback ======
+function play(){ if(!buffer) return; stop(); src = actx.createBufferSource(); src.buffer = buffer; const gain=actx.createGain(); src.connect(gain).connect(actx.destination); startTime = actx.currentTime - pauseTime; src.start(0, pauseTime); playing = true; src.onended = ()=>{ playing=false; pauseTime=0; } }
+function pause(){ if(!playing) return; try{ src.stop(); }catch{} pauseTime = Math.max(0, actx.currentTime - startTime); playing=false; }
+function stop(){ if(src){ try{src.stop();}catch{} } playing=false; pauseTime=0; }
+
+// UI buttons
+const btnPlay = document.getElementById('play');
+const btnPause = document.getElementById('pause');
+const btnStop = document.getElementById('stop');
+const btnTap = document.getElementById('tap');
+const btnDetect = document.getElementById('detect');
+const btnReset = document.getElementById('reset');
+const zoomEl = document.getElementById('zoom');
+const timeEl = document.getElementById('time');
+
+btnPlay.onclick = async ()=>{ actx = actx || new (window.AudioContext||window.webkitAudioContext)(); await actx.resume(); play(); };
+btnPause.onclick = ()=> pause();
+btnStop.onclick = ()=>{ stop(); drawAll(); };
+btnTap.onclick = ()=> { tapNow(); };
+btnDetect.onclick = ()=>{ pause(); detectOnsets(); };
+btnReset.onclick = ()=>{ labels=[]; drawAll(); };
+zoomEl.oninput = ()=>{ pxPerSec = 30 + 10*parseInt(zoomEl.value,10); setCanvasSizes(); drawAll(); };
+
+// Keyboard shortcuts
+window.addEventListener('keydown', (e)=>{
+  if(e.target.tagName==='INPUT' || e.target.tagName==='SELECT' || e.target.tagName==='TEXTAREA') return;
+  if(e.code==='Space'){ e.preventDefault(); if(playing) pause(); else { actx = actx || new (window.AudioContext||window.webkitAudioContext)(); actx.resume(); play(); } }
+  if(e.key==='m' || e.key==='M' || e.key==='Enter'){ e.preventDefault(); tapNow(); }
+  if(e.key==='d' || e.key==='D'){ e.preventDefault(); pause(); detectOnsets(); }
+});
+
+function currentTime(){ return playing ? (actx.currentTime - startTime) : pauseTime; }
+function updateTimeLabel(now){ timeEl.textContent = `${now.toFixed(3)} / ${duration.toFixed(3)} s`; }
+
+// Auto-scroll to keep playhead in view
+function ensurePlayheadInView(){ const x = timeToX(currentTime()); const left = wrap.scrollLeft, right = left + wrap.clientWidth; const margin = 80; if(x < left+margin) wrap.scrollLeft = Math.max(0, x - margin); else if(x > right - margin) wrap.scrollLeft = Math.max(0, x - wrap.clientWidth + margin); }
+
+// ====== Drawing ======
+function drawWave(){
+  const W = wave.width/dpr, H = wave.height/dpr; ctxW.clearRect(0,0,W,H);
+  if(!buffer){ ctxW.fillStyle='#89a'; ctxW.fillText('Load an audio file…', 12, 18); return; }
+  const ch = buffer.getChannelData(0); const samplesPerPx = Math.max(1, Math.floor(sampleRate/pxPerSec)); const mid = H/2;
+  ctxW.strokeStyle = '#5b6b85'; ctxW.beginPath(); ctxW.moveTo(0,mid); ctxW.lineTo(W,mid); ctxW.stroke();
+  ctxW.strokeStyle = '#9ab0cf'; ctxW.beginPath();
+  for(let x=0; x<W; x++){
+    const i0 = Math.min(ch.length-1, Math.floor(x * samplesPerPx)); const i1 = Math.min(ch.length, i0 + samplesPerPx);
+    let min=1, max=-1; for(let i=i0;i<i1;i++){ const v=ch[i]; if(v<min)min=v; if(v>max)max=v; }
+    const y1 = mid - min*mid, y2 = mid - max*mid; ctxW.moveTo(x, y1); ctxW.lineTo(x, y2);
+  }
+  ctxW.stroke();
+}
+function drawOverlay(){
+  const W = overlay.width/dpr, H = overlay.height/dpr; ctxO.clearRect(0,0,W,H);
+  if(!buffer) return;
+  // playhead
+  const now = currentTime(); updateTimeLabel(Math.max(0, Math.min(duration, now)));
+  const px = timeToX(now); ctxO.strokeStyle='#fff'; ctxO.beginPath(); ctxO.moveTo(px,0); ctxO.lineTo(px,H); ctxO.stroke();
+  // markers
+  ctxO.font = '12px ui-monospace,Menlo,monospace'; ctxO.textBaseline='top';
+  for(let i=0;i<labels.length;i++){
+    const m = labels[i]; const mx = timeToX(m.t); const col = m.color || '#fff';
+    ctxO.strokeStyle = col; ctxO.beginPath(); ctxO.moveTo(mx,0); ctxO.lineTo(mx,H); ctxO.stroke();
+    const tag = `${m.t.toFixed(3)} ${m.text||'M'}`; const tw = ctxO.measureText(tag).width+8; const th=16;
+    ctxO.fillStyle='rgba(10,14,22,.85)'; ctxO.fillRect(mx+2, 2, tw, th);
+    ctxO.strokeStyle='rgba(60,80,120,.9)'; ctxO.strokeRect(mx+2, 2, tw, th);
+    ctxO.fillStyle=col; ctxO.fillText(tag, mx+6, 4);
+  }
+}
+function drawAll(){ setCanvasSizes(); drawWave(); drawOverlay(); }
+
+// Animation loop
+function tick(){ if(buffer){ if(playing){ ensurePlayheadInView(); } drawOverlay(); } requestAnimationFrame(ticket); }
+function ticket(){ tick(); }
+requestAnimationFrame(ticket);
+
+// ====== Interactions (mouse/touch) ======
+function findMarkerNearX(x, tol=6){ let idx=-1, best=1e9; for(let i=0;i<labels.length;i++){ const dx=Math.abs(timeToX(labels[i].t)-x); if(dx<tol && dx<best){ best=dx; idx=i; } } return idx; }
+
+overlay.addEventListener('pointerdown',(ev)=>{
+  if(!buffer) return; overlay.setPointerCapture(ev.pointerId); dragPointerId = ev.pointerId;
+  const rect = overlay.getBoundingClientRect(); const x = ev.clientX - rect.left + wrap.scrollLeft; const idx = findMarkerNearX(x, 8);
+  if(ev.altKey && idx>=0){ labels.splice(idx,1); drawAll(); return; }
+  // If playing, treat click as a tap at the playhead (easier to keep rhythm)
+  if(playing){ labels.push({ t: currentTime(), text:'Tap', color:'#ffd166' }); labels.sort((a,b)=>a.t-b.t); drawOverlay(); return; }
+  // Paused: either grab marker (drag) or add at clicked time
+  if(idx>=0){ dragIndex=idx; dragging=true; }
+  else { const t = Math.max(0, Math.min(duration, xToTime(x))); labels.push({ t, text:'M', color:'#ffffff' }); labels.sort((a,b)=>a.t-b.t); drawAll(); }
+});
+overlay.addEventListener('pointermove',(ev)=>{
+  if(!buffer || !dragging || dragIndex<0 || ev.pointerId!==dragPointerId) return; const rect = overlay.getBoundingClientRect(); const x = ev.clientX - rect.left + wrap.scrollLeft; const t = Math.max(0, Math.min(duration, xToTime(x))); labels[dragIndex].t = t; drawOverlay();
+});
+overlay.addEventListener('pointerup',()=>{ dragging=false; dragIndex=-1; dragPointerId=null; });
+
+// ====== Tapping ======
+function tapNow(){ if(!buffer) return; const t = currentTime(); labels.push({ t, text:'Tap', color:'#ffd166' }); labels.sort((a,b)=>a.t-b.t); drawOverlay(); }
+
+// ====== Detection (simple, fast) ======
+function detectOnsets(){ if(!buffer) return; // simple hybrid: energy rise + spectral flux proxy
+  const ch = buffer.getChannelData(0); const hop = 512; const win = 2048; const rms=[], energy=[]; let prevMag=null; const flux=[]; const sr=sampleRate;
+  for(let i=0;i+win<=ch.length;i+=hop){ let sum=0; for(let j=0;j<win;j++){ const v=ch[i+j]; sum+=v*v; } const r=Math.sqrt(sum/win); rms.push(r); energy.push(r); // rough mag spectrum via DFT-lite: 8 bins
+    let mag=0; for(let j=0;j<win;j+=16){ mag+=Math.abs(ch[i+j]); } if(prevMag!==null){ flux.push(Math.max(0,mag-prevMag)); } else flux.push(0); prevMag=mag; }
+  // smooth
+  function smooth(a){ const out=new Float32Array(a.length); const a1=0.3; out[0]=a[0]; for(let i=1;i<a.length;i++) out[i]=a1*a[i]+(1-a1)*out[i-1]; return out; }
+  const sEn = smooth(energy); const sFx = smooth(flux);
+  // threshold
+  const thEn = mean(sEn)+std(sEn); const thFx = mean(sFx)+0.5*std(sFx);
+  const peaks=[]; for(let i=2;i<sEn.length-2;i++){ const isPeak = (sEn[i]>thEn && sEn[i]>sEn[i-1] && sEn[i]>sEn[i+1]) || (sFx[i]>thFx && sFx[i]>sFx[i-1] && sFx[i]>sFx[i+1]); if(isPeak){ peaks.push(i); i+=2; } }
+  labels = peaks.map(i=>({ t: (i*hop)/sr, text: (sFx[i]>thFx?'flux':'energy'), color:(sFx[i]>thFx?COLORS.flux:COLORS.energy) }));
+  drawAll();
+}
+function mean(a){ let s=0; for(let i=0;i<a.length;i++) s+=a[i]; return s/a.length; }
+function std(a){ const m=mean(a); let s=0; for(let i=0;i<a.length;i++) s+=(a[i]-m)*(a[i]-m); return Math.sqrt(s/a.length)||1; }
+
+// ====== Init ======
+window.addEventListener('resize', ()=>{ setCanvasSizes(); drawAll(); });
+setCanvasSizes(); drawAll();
+</script>
+</body>
+</html>
